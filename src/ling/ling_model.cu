@@ -319,6 +319,15 @@ static void note_dense_converted(const maya::TensorInfo& t) {
                  "(the format the kernels read)\n", t.name.c_str(), std::string(t.type_name()).c_str());
 }
 
+// One line, the first time a Q5_0 matrix is decoded and re-quantised: llama.cpp writes rows whose length is not a
+// multiple of 256 in Q5_0 (a community Q4_K_M's MLA attn_k_b), and the kernels read Q8_0, Q6_K and the i-quants.
+static void note_q5_0_converted(const maya::TensorInfo& t) {
+    static std::atomic<bool> said{false};
+    if (said.exchange(true)) return;
+    std::fprintf(stderr, "ling load: %s is Q5_0 - decoded and quantised to Q8_0 as it loads "
+                 "(the format the kernels read)\n", t.name.c_str());
+}
+
 void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
                                const std::map<std::string, const maya::TensorInfo*>& want) {
     set_dev(g.dev);
@@ -342,11 +351,27 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         CK(cudaStreamSynchronize(g.s));   // (q ends here)
         return (const uint8_t*) p;
     };
+    // a Q5_0 matrix (llama.cpp's type for rows whose length is not a multiple of 256 - a community GGUF's attn_k_b):
+    // decoded and re-quantised to Q8_0 rows from the load on, the type the kernels read
+    auto dev_q5_0 = [&](const maya::TensorInfo& t, int k) -> const uint8_t* {
+        note_q5_0_converted(t);
+        if (k <= 0 || t.elements() % (uint64_t) k)
+            throw std::runtime_error("GGUF: " + t.name + ": ragged rows");
+        const std::vector<uint8_t> q = ling::dense::to_q8_0_from_q5_0(gf.tensor_data(t), t.elements() / (uint64_t) k,
+                                                                      (uint64_t) k, t.name);
+        void* p = dev_alloc(g, q.size());
+        CK(cudaMemcpyAsync(p, q.data(), q.size(), cudaMemcpyHostToDevice, g.s));
+        CK(cudaStreamSynchronize(g.s));   // (q ends here)
+        return (const uint8_t*) p;
+    };
     auto dev_mat = [&](const maya::TensorInfo& t, int k, int n) -> Mat {
         expect_shape(t, {k, n});
         Mat m;
         if (ling::dense::is_float_type((int) t.type)) {
             m.p = dev_q8(t, k);
+            m.type = ling::dense::kQ8_0;
+        } else if ((int) t.type == ling::dense::kQ5_0) {
+            m.p = dev_q5_0(t, k);
             m.type = ling::dense::kQ8_0;
         } else {
             if (!iq::mv_supported((int) t.type))
@@ -1059,6 +1084,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         if (ling::dense::is_float_type((int) teh.type)) {    // F32 / F16 / BF16: Q8_0 rows (ling_dense.hpp)
             note_dense_converted(teh);
             const std::vector<uint8_t> q = ling::dense::to_q8_0((int) teh.type, gf.tensor_data(teh), teh.elements(), (uint64_t) (2 * E), teh.name);
+            void* pq = dev_alloc(glast, q.size());
+            CK(cudaMemcpyAsync(pq, q.data(), q.size(), cudaMemcpyHostToDevice, glast.s));
+            CK(cudaStreamSynchronize(glast.s));
+            mtp_.eh_proj = {(const uint8_t*) pq, ling::dense::kQ8_0, 2 * E, E, iq::row_bytes(ling::dense::kQ8_0, 2 * E)};
+        } else if ((int) teh.type == ling::dense::kQ5_0) {  // Q5_0: decoded to Q8_0 rows (ling_dense.hpp)
+            note_q5_0_converted(teh);
+            const std::vector<uint8_t> q = ling::dense::to_q8_0_from_q5_0(gf.tensor_data(teh),
+                                                                          teh.elements() / (uint64_t) (2 * E),
+                                                                          (uint64_t) (2 * E), teh.name);
             void* pq = dev_alloc(glast, q.size());
             CK(cudaMemcpyAsync(pq, q.data(), q.size(), cudaMemcpyHostToDevice, glast.s));
             CK(cudaStreamSynchronize(glast.s));

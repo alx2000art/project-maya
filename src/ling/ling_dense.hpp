@@ -6,6 +6,9 @@
 // round(x / d) as int8), the format the kernels already read for a Q8_0 file.  The result is the Q8_0 the same
 // weights give in llama.cpp; matrices a file already holds in a block type are not touched by any of this.
 // F16 -> F32 is exact and is used for the router (which the kernels read in F32 or BF16).
+// A dense matrix a community GGUF holds in Q5_0 (llama.cpp's type for rows whose length is not a multiple of 256 -
+// an MLA attn_k_b) is decoded and written as Q8_0 rows the same way; every other block type goes to the kernels as
+// it is.
 //
 // Host code only, no CUDA: tests/ling_unit_test.cpp runs it.
 #pragma once
@@ -19,8 +22,9 @@
 
 namespace ling::dense {
 
-constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kBF16 = 30;
+constexpr int kF32 = 0, kF16 = 1, kQ5_0 = 6, kQ8_0 = 8, kBF16 = 30;
 constexpr size_t kQ8Block = 32, kQ8Bytes = 34;
+constexpr size_t kQ5Block = 32, kQ5Bytes = 22;   // (a Q5_0 block: d (F16) + qh[4] + qs[16])
 
 inline bool is_float_type(int t) { return t == kF32 || t == kF16 || t == kBF16; }
 inline size_t element_bytes(int t) { return t == kF32 ? 4 : 2; }
@@ -91,6 +95,21 @@ inline float load_value(int type, const uint8_t* p, size_t i) {
 /// Bytes of `rows` rows of k values as Q8_0 (k a multiple of 32).
 inline size_t q8_0_bytes(uint64_t rows, uint64_t k) { return (size_t) (rows * (k / kQ8Block) * kQ8Bytes); }
 
+/// One block of 32 values as ggml's Q8_0: d = max|x| / 127 (F16), every value round(x / d) as int8; a value that is
+/// not finite throws (a block scale of inf / nan would be silent garbage).
+inline void quantize_block_q8(const float* v, uint8_t* out, const std::string& what) {
+    float amax = 0.0f;
+    for (size_t j = 0; j < kQ8Block; ++j) {
+        if (!std::isfinite(v[j])) throw std::runtime_error("GGUF: " + what + ": a value is not finite");
+        amax = std::fmax(amax, std::fabs(v[j]));
+    }
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    const uint16_t dh = f32_to_f16(d);
+    std::memcpy(out, &dh, 2);
+    for (size_t j = 0; j < kQ8Block; ++j) out[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+}
+
 /// ggml's quantize_row_q8_0_ref over rows * k values of a float-typed tensor (F32, F16 or BF16, rows k apart) into
 /// dst (q8_0_bytes(rows, k) bytes).  Throws when the type is not a float one, k is not a multiple of 32, or a value is
 /// not finite (a block scale of inf / nan would be silent garbage).
@@ -102,17 +121,9 @@ inline void to_q8_0(int type, const uint8_t* src, uint64_t rows, uint64_t k, uin
         const uint8_t* row = src + (size_t) (r * k) * element_bytes(type);
         uint8_t* out = dst + (size_t) (r * (k / kQ8Block)) * kQ8Bytes;
         for (uint64_t b = 0; b < k / kQ8Block; ++b, out += kQ8Bytes) {
-            float v[kQ8Block], amax = 0.0f;
-            for (size_t j = 0; j < kQ8Block; ++j) {
-                v[j] = load_value(type, row, (size_t) (b * kQ8Block + j));
-                if (!std::isfinite(v[j])) throw std::runtime_error("GGUF: " + what + ": a value is not finite");
-                amax = std::fmax(amax, std::fabs(v[j]));
-            }
-            const float d = amax / 127.0f;
-            const float id = d != 0.0f ? 1.0f / d : 0.0f;
-            const uint16_t dh = f32_to_f16(d);
-            std::memcpy(out, &dh, 2);
-            for (size_t j = 0; j < kQ8Block; ++j) out[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+            float v[kQ8Block];
+            for (size_t j = 0; j < kQ8Block; ++j) v[j] = load_value(type, row, (size_t) (b * kQ8Block + j));
+            quantize_block_q8(v, out, what);
         }
     }
 }
@@ -122,6 +133,43 @@ inline std::vector<uint8_t> to_q8_0(int type, const uint8_t* src, uint64_t eleme
     if (k == 0 || elements % k != 0) throw std::runtime_error("GGUF: " + what + ": ragged rows");
     std::vector<uint8_t> out(q8_0_bytes(elements / k, k));
     to_q8_0(type, src, elements / k, k, out.data(), what);
+    return out;
+}
+
+/// ggml's block_q5_0 as 32 values: d (F16) at 0, the 5th bit of every value in qh[4] at 2, the nibbles in qs[16] at
+/// 6 - element j is the low nibble with 5th bit j, element j + 16 the high nibble with 5th bit j + 16, minus 16,
+/// times d.
+inline void q5_0_block_to_f32(const uint8_t* block, float* v) {
+    uint16_t dh;
+    std::memcpy(&dh, block, 2);
+    const float d = f16_to_f32(dh);
+    uint32_t h = 0;
+    for (size_t i = 0; i < 4; ++i) h |= (uint32_t) block[2 + i] << (8 * i);
+    const uint8_t* qs = block + 6;
+    for (size_t j = 0; j < kQ5Block / 2; ++j) {
+        const int x0 = (int) (qs[j] & 0x0fu) | (int) (((h >> j) & 1u) << 4);
+        const int x1 = (int) (qs[j] >> 4) | (int) (((h >> (j + 16)) & 1u) << 4);
+        v[j] = (float) (x0 - 16) * d;
+        v[j + kQ5Block / 2] = (float) (x1 - 16) * d;
+    }
+}
+
+/// A Q5_0 tensor's rows decoded to Q8_0 rows (q8_0_bytes(rows, k)): a community GGUF keeps a dense matrix (an MLA
+/// attn_k_b) in Q5_0 - llama.cpp's type for rows whose length is not a multiple of 256 - while the kernels read Q8_0,
+/// Q6_K and the i-quants only.  k a multiple of 32; rows of k values.
+inline std::vector<uint8_t> to_q8_0_from_q5_0(const uint8_t* src, uint64_t rows, uint64_t k, const std::string& what = "") {
+    if (k == 0 || k % kQ5Block != 0)
+        throw std::runtime_error("GGUF: " + what + ": a Q5_0 matrix needs rows of a multiple of 32 values");
+    std::vector<uint8_t> out(q8_0_bytes(rows, k));
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint8_t* row = src + (size_t) (r * (k / kQ5Block)) * kQ5Bytes;
+        uint8_t* dst = out.data() + (size_t) (r * (k / kQ8Block)) * kQ8Bytes;
+        for (uint64_t b = 0; b < k / kQ5Block; ++b) {
+            float v[kQ8Block];
+            q5_0_block_to_f32(row + (size_t) b * kQ5Bytes, v);
+            quantize_block_q8(v, dst + (size_t) b * kQ8Bytes, what);
+        }
+    }
     return out;
 }
 
