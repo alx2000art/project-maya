@@ -2570,9 +2570,9 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
     if (F->cpu_fmt.size() != F->L.size()) F->cpu_fmt.assign(F->L.size(), maya::kernels::cpu::NativeFmt{});
     for (int il = l0_; il < lt_; ++il) {
         const auto& ly = F->L[(size_t) il];
-        if (ly.moe && gf::moe_supported(ly.gu_type) && gf::moe_supported(ly.d_type)) {
-            if (!maya::kernels::cpu::native_fmt(ly.gu_type, ly.d_type, g_.n_embd, g_.n_ff_exp,
-                                                 F->cpu_fmt[(size_t) il], err)) return false;
+        if (ly.moe && gf::moe_supported(ly.gu_type) && gf::moe_supported(ly.d_type) && gf::moe_supported(ly.u_type)) {
+            if (!maya::kernels::cpu::native_fmt_mixed(ly.gu_type, ly.u_type, ly.d_type, g_.n_embd, g_.n_ff_exp,
+                                                      F->cpu_fmt[(size_t) il], err)) return false;
         } else if (ly.moe && exl3_ok(ly)) {
             // EXL3: the device adds the host's answer (the helper's sum) only where cpu_fmt marks the layer (the
             // `lane` of fast_moe_experts, glm_window.cu, glm_rows.cu) - set exactly as fast_cpu_lane_setup does, so a
@@ -2727,7 +2727,7 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             maya::kernels::exl3::moe_gate_up(xa, x_d, nullptr, s);
             maya::kernels::exl3::moe_down(xa, nullptr, nullptr, out_d, s);
         } else {
-            gf::moe_gate_up(Ly.gu_type, plan, n, g.n_embd, g.n_ff_exp, g.swiglu_exp, xq, hq, nullptr, 0, nullptr, 0, nullptr, s);
+            gf::moe_gate_up(Ly.gu_type, Ly.u_type, plan, n, g.n_embd, g.n_ff_exp, g.swiglu_exp, xq, hq, nullptr, 0, nullptr, 0, nullptr, s);
             gf::moe_down(Ly.d_type, plan, n, g.n_embd, g.n_ff_exp, Ly.down_off, hq, nullptr, out_d, s);
         }
         if (!glmfast::cuda_ok(cudaMemcpyAsync(ref.data(), out_d, ref.size() * sizeof(float), cudaMemcpyDeviceToHost, s),
@@ -4132,7 +4132,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         }
         std::string e2;
         kc::NativeFmt f;
-        if (kc::native_fmt(Ly.gu_type, Ly.d_type, g.n_embd, g.n_ff_exp, f, e2) && f.h_bytes <= kc::kNativeHBytes)
+        if (kc::native_fmt_mixed(Ly.gu_type, Ly.u_type, Ly.d_type, g.n_embd, g.n_ff_exp, f, e2) && f.h_bytes <= kc::kNativeHBytes)
             F->cpu_fmt[(size_t) il] = f;
         if (il_cal < 0 && F->cpu_fmt[(size_t) il].n_ff > 0) il_cal = il;
     }
@@ -4649,7 +4649,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         cudaMemcpyAsync(F->md.plan_ptr, &sp, 8, cudaMemcpyHostToDevice, F->cs);
         cudaMemcpyAsync(F->md.plan_w, &one, 4, cudaMemcpyHostToDevice, F->cs);
         cudaMemsetAsync(F->md.cpu_flag, 0, 4, F->cs);
-        gf::moe_gate_up(Ly.gu_type, F->md, 1, E, FFE, g.swiglu_exp, dxq, dhq, nullptr, 0, nullptr, 0, nullptr, F->cs);
+        gf::moe_gate_up(Ly.gu_type, Ly.u_type, F->md, 1, E, FFE, g.swiglu_exp, dxq, dhq, nullptr, 0, nullptr, 0, nullptr, F->cs);
         gf::moe_down(Ly.d_type, F->md, 1, E, FFE, Ly.down_off, dhq, nullptr, dout, F->cs);
         cudaMemcpyAsync(xc.data(), dx, (size_t) E * 4, cudaMemcpyDeviceToHost, F->cs);
         cudaMemcpyAsync(og.data(), dout, (size_t) E * 4, cudaMemcpyDeviceToHost, F->cs);
@@ -5028,11 +5028,11 @@ bool Glm5Model::fast_warm(std::string& err) {
                 return;
             }
             const uint64_t off = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.gu_bytes
-                                 : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.gu_bytes
+                                 : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.up_bytes
                                              : nl.down_off + (uint64_t) J.e * Ly.dn_bytes;
-            const size_t len = role == 2 ? Ly.dn_bytes : Ly.gu_bytes;
+            const size_t len = role == 2 ? Ly.dn_bytes : role == 1 ? Ly.up_bytes : Ly.gu_bytes;
             uint8_t* base = J.vram ? F->stage[(size_t) (job / 3)] : J.dst;
-            uint8_t* d = base + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes);
+            uint8_t* d = base + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off);
             if (!glmtier::read_split(F->tier.get(), J.il, J.vram ? nullptr : J.dst, (size_t) (d - base), len, [&](uint8_t* b) { read_slice(sh, off, len, b); }))   // glm-dsa B8.4
             read_slice(sh, off, len, d);
         };
@@ -5048,7 +5048,7 @@ bool Glm5Model::fast_warm(std::string& err) {
                 }
                 const uint64_t e = (uint64_t) J.e;
                 pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k});
-                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k + 1});
+                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.up_bytes, Ly.up_bytes, 3 * k + 1});
                 pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * Ly.dn_bytes, Ly.dn_bytes, 3 * k + 2});
             }
             glmwarm::read_order(pc);
@@ -6300,13 +6300,14 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
     }
     const Shard& sh = pack_shards_[(size_t) (role == 0 ? nl.gate_shard : role == 1 ? nl.up_shard : nl.down_shard)];
     const uint64_t off = role == 0   ? nl.gate_off + (uint64_t) e * Ly.gu_bytes
-                         : role == 1 ? nl.up_off + (uint64_t) e * Ly.gu_bytes
+                         : role == 1 ? nl.up_off + (uint64_t) e * Ly.up_bytes
                                      : nl.down_off + (uint64_t) e * Ly.dn_bytes;
-    const size_t len = role == 2 ? Ly.dn_bytes : Ly.gu_bytes;
+    const size_t len = role == 2 ? Ly.dn_bytes : role == 1 ? Ly.up_bytes : Ly.gu_bytes;
     const size_t piece = ((len + (size_t) n_chunks - 1) / (size_t) n_chunks + 4095) & ~(size_t) 4095;
     const size_t c0 = std::min(len, (size_t) chunk * piece), c1 = std::min(len, c0 + piece);
-    if (c1 > c0 && !glmtier::read_split(fast_->tier.get(), il, blob, (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0, c1 - c0, [&](uint8_t* b) { read_slice(sh, off + c0, c1 - c0, b); }))   // glm-dsa B8.4
-        read_slice(sh, off + c0, c1 - c0, blob + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0);
+    const size_t role_at = role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off;
+    if (c1 > c0 && !glmtier::read_split(fast_->tier.get(), il, blob, role_at + c0, c1 - c0, [&](uint8_t* b) { read_slice(sh, off + c0, c1 - c0, b); }))   // glm-dsa B8.4
+        read_slice(sh, off + c0, c1 - c0, blob + role_at + c0);
 }
 
 // ---- LOOKAHEAD, for the route of layer il (service thread, F->mu held): score the predictions made for this layer
@@ -7405,7 +7406,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         err = "glm fast: shared expert down";
         return false;
     }
-    gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
+    gf::moe_gate_up(Ly.gu_type, Ly.u_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
                     sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
     if (F->prof_on) F->mark("moe_gate_up");
     gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,

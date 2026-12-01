@@ -1245,10 +1245,14 @@ bool Glm5Model::prefill_setup(std::string& err) {
             deq_ok(Ly.sh_down, "ffn_down_shexp", il);
             // glm-dsa B14.2 (EXL3: run_set_x3).  A matrix MMQ cannot multiply takes the FP16 products (expert_f16);
             // only a type with neither keeps the whole prompt on the token path.  A layer whose gate and up are
-            // different types (a community quant) has no batched kernel yet: the prompt takes the token path, which
-            // reads them mixed
+            // different types (a community quant) runs the same FP16 products, each role converted by its own type
             if (!Ly.exl3 && Ly.u_type != Ly.gu_type) {
-                why += "blk." + std::to_string(il) + " experts (mixed gate/up types) ";
+                if (!mmq::to_f16_supported(Ly.gu_type) || !mmq::to_f16_supported(Ly.u_type))
+                    why += "blk." + std::to_string(il) + " experts (mixed types without an FP16 conversion) ";
+                else {
+                    f16_gu = true;
+                    f16_why += std::to_string(il) + " gate/up mixed, FP16, ";
+                }
             } else if (!Ly.exl3 && !experts_fused(g, Ly.gu_type, Ly.d_type)) {
                 const bool gu_mmq = expert_mmq(g, Ly.gu_type), d_mmq = expert_mmq(g, Ly.d_type);
                 if ((!gu_mmq && !expert_f16(g, Ly.gu_type)) || (!d_mmq && !expert_f16(g, Ly.d_type))) {
@@ -3821,15 +3825,17 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }();
         const bool glu = glu_on && mmq::glu_supported(Ly.gu_type, nff);
         // the Volta grouped-WMMA products for this layer (MAYA_PF_WMMA): the run_set's branch below converts the
-        // activations to FP16 and runs both products on the tensor cores; a rejected launch falls back to MMQ once
-        const bool wmma = moe_wmma_on(Ly.gu_type, Ly.d_type, E, nff);
+        // activations to FP16 and runs both products on the tensor cores; a rejected launch falls back to MMQ once.
+        // A mixed gate/up layer takes the cuBLAS FP16 products instead (each role its own type).
+        const bool mixed_gu = Ly.u_type != Ly.gu_type;
+        const bool wmma = !mixed_gu && moe_wmma_on(Ly.gu_type, Ly.d_type, E, nff);
         static bool wmma_fell_back = false;
         // the FP16 products of a matrix MMQ cannot multiply (expert_f16: IQ1_M; on a V100 a type without sm_70 code),
         // the layer's other matrix on MMQ as in any layer: each routed expert's matrix dequantized to FP16 (convert.cu)
         // and multiplied by cuBLAS over its rows, kF16ExpertRows a GEMM (prefill_setup sized the scratch for it)
         // (an EXL3 layer has its own products, a layer the HIP fused kernel takes runs that: as prefill_setup)
-        const bool f16_any = !Ly.exl3 && !experts_fused(g, Ly.gu_type, Ly.d_type);
-        const bool f16_gu = f16_any && expert_f16(g, Ly.gu_type), f16_dn = f16_any && expert_f16(g, Ly.d_type);
+        const bool f16_any = !Ly.exl3 && (mixed_gu || !experts_fused(g, Ly.gu_type, Ly.d_type));
+        const bool f16_gu = f16_any && (mixed_gu || expert_f16(g, Ly.gu_type)), f16_dn = f16_any && expert_f16(g, Ly.d_type);
         const int64_t f16_wgu = (int64_t) 2 * nff * E, f16_wdn = (int64_t) E * nff;
         if ((f16_gu && S->w16_elems < f16_wgu + E) || (f16_dn && S->w16_elems < f16_wdn + nff)) {
             err = "glm prefill: no FP16 weight scratch for the layer's expert products";
@@ -3854,7 +3860,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             for (int i = i0; i < i1; ++i) {
                 const int n_i = hb[i + 1] - hb[i];
                 if (n_i <= 0) continue;
-                mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, f16_wgu, s);
+                if (mixed_gu) {   // gate and up, each converted by its own type; the F16 buffer keeps [gate | up]
+                    mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, (int64_t) nff * E, s);
+                    mmq::to_f16(Ly.u_type, wbase + (size_t) i * stride + Ly.gu_bytes, S->w16 + (size_t) nff * E,
+                                (int64_t) nff * E, s);
+                } else {
+                    mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, f16_wgu, s);
+                }
                 for (int c0 = 0; c0 < n_i; c0 += cap) {
                     const int n = std::min(cap, n_i - c0);
                     x3::rows_f16(S->x, E, M.row_tok + r0 + hb[i] + c0, n, E, X16, s);
@@ -3896,7 +3908,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_HIP_PREFILL_FUSED)
         // X is rounded once per token; the fused GU epilogue writes rounded H.
         // The shared scratch reserves the larger of the two activation formats.
-        const bool fused = E == 4096 && nff == 2048 &&
+        const bool fused = !mixed_gu && E == 4096 && nff == 2048 &&
                            maya::prefill::rdna4::supported(Ly.gu_type, Ly.d_type);
         bool fused_x_ready = false;
 #endif
@@ -4060,7 +4072,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             return blas_dev[dev] - 1;
 #endif
         }();
-        const bool use_blas = blas_rows > 0 && !Ly.exl3 && mmq::to_f16_supported(Ly.gu_type) &&
+        const bool use_blas = blas_rows > 0 && !Ly.exl3 && Ly.u_type == Ly.gu_type && mmq::to_f16_supported(Ly.gu_type) &&
                               mmq::to_f16_supported(Ly.d_type) && S->w16_mmq_elems >= (int64_t) 2 * nff * E + E;
         const auto run_blas_q = [&](const uint8_t* blob, int a, int nrows, int r0) {
             namespace x3 = maya::kernels::exl3;

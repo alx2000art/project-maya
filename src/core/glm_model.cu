@@ -3294,17 +3294,22 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         err = "pack: an EXL3 model runs on the fast path only (unset MAYA_GLM_SLOW)";
         return false;
     }
-    // A community quant whose expert layers mix gate/up types: the fast path's expert kernels take one type for both
-    // (their routing then sees garbage), while the token path reads them with native_expert_grouped's two passes.
-    // Run the token path instead - the same fallback MAYA_GLM_SLOW=1 gives.  Checked before the uploads below,
-    // whose sizes fast_mode_ decides.
+    // A community quant whose expert layers mix gate/up types (llama.cpp's importance-matrix recipes): the fast
+    // path reads the up rows with their own type through the generic row dot, and its prefill converts gate and up
+    // to FP16 per role.  The draft block's verify kernels and tensor parallel still take one type for both, so they
+    // stay off below (MTP on a mixed pack, TP refused).
+    bool mixed_gu = false;
     for (const auto& nl : pack_layers_)
         if (nl.layer >= 0 && nl.fmt.mixed()) {
-            std::fprintf(stderr, "glm fast: off - layer %d's experts mix gate/up types; the token path reads them\n",
-                         nl.layer);
-            fast_mode_ = false;
+            mixed_gu = true;
+            std::fprintf(stderr, "glm fast: layer %d's experts mix gate/up types (gate %d, up %d): the up rows take "
+                                 "the generic row dot\n", nl.layer, nl.fmt.gu_type, nl.fmt.u_type);
             break;
         }
+    if (mixed_gu && tp_on()) {
+        err = "pack: mixed gate/up expert types with tensor parallel are not supported";
+        return false;
+    }
     const auto keep16 = [&](const Row& r, const maya::TensorInfo* t) {
         return (fast_mode_ || g_.arch == GlmArch::GlmDsa) && r.kind == "4" && t->elements() >= 65536;   // glm-dsa B3.5
     };
@@ -3700,7 +3705,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
-    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
+    if (mixed_gu && (g_.nextn > 0 || mtp_extra))
+        std::fprintf(stderr, "glm mtp: off - the draft block's verify kernels take one gate/up type (the pack mixes "
+                             "them)\n");
+    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() && !mixed_gu &&
         !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
         (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;

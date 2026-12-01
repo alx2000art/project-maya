@@ -4837,7 +4837,7 @@ __global__ void __launch_bounds__(NW * 32)
 template<int TG>
 __global__ void __launch_bounds__(GU_WARPS * 32)
 #endif
-moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
+moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit, int up_type,
                                                                     const block_q8_1* __restrict__ xq,
                                                                     block_q8_1* __restrict__ hq,
                                                                     const uint8_t* __restrict__ sh_down, int sh_type,
@@ -4906,6 +4906,8 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     __syncthreads();
     const size_t rb = rbytes<TG>(n_embd);
     const uint8_t* blob = (const uint8_t*) ptr;
+    const uint8_t* up_blob = blob + (size_t) n_ff * rb;   // the up rows follow the gate's (NativeFmt::up_off)
+    const bool mixed_up = up_type != TG;
     // each warp: 2 gate + 2 up rows in ONE pass (one activation load per call for all four)
     constexpr int RPW = GU_ROWS / NW;
     const uint8_t* rows[2 * RPW];
@@ -4913,7 +4915,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     for (int j = 0; j < RPW; ++j) {
         const int r = chunk * GU_ROWS + warp * RPW + j;
         rows[j] = blob + (size_t) r * rb;
-        rows[RPW + j] = blob + (size_t) n_ff * rb + (size_t) r * rb;
+        if (!mixed_up) rows[RPW + j] = up_blob + (size_t) r * rb;
     }
     float s[2 * RPW];
     const uint32_t* tab = s_tab;
@@ -4921,13 +4923,27 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     if constexpr (GLOBAL) tab = TG == 16 ? (const uint32_t*) iq2xxs_grid :
                                 TG == 18 ? (const uint32_t*) iq3xxs_grid : (const uint32_t*) iq2s_grid;
     if constexpr (LUT) {
-        rows_dot_rdna<TG, 2 * RPW>(rows, xq, n_embd, lane, tab, s_sign, s, DIRECT, WIDE);
+        if (mixed_up) rows_dot_rdna<TG, RPW>(rows, xq, n_embd, lane, tab, s_sign, s, DIRECT, WIDE);
+        else rows_dot_rdna<TG, 2 * RPW>(rows, xq, n_embd, lane, tab, s_sign, s, DIRECT, WIDE);
     } else
 #endif
 #if GLMF_SM60
-    if constexpr (sm60_sign_on<TG>) rows_dot<TG, 2 * RPW, true>(rows, xg, n_embd, lane, tab, s, s_sg); else
+    if constexpr (sm60_sign_on<TG>) {
+        if (mixed_up) rows_dot<TG, RPW, true>(rows, xg, n_embd, lane, tab, s, s_sg);
+        else rows_dot<TG, 2 * RPW, true>(rows, xg, n_embd, lane, tab, s, s_sg);
+    } else
 #endif
-    rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
+    {
+        if (mixed_up) rows_dot<TG, RPW>(rows, xg, n_embd, lane, tab, s);
+        else rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
+    }
+    if (mixed_up) {   // the up rows of a community quant's mixed layer: their own type and row bytes
+#pragma unroll
+        for (int j = 0; j < RPW; ++j) {
+            const int r = chunk * GU_ROWS + warp * RPW + j;
+            s[RPW + j] = any_row_dot(up_type, up_blob, r, xg, nullptr, n_embd, lane);
+        }
+    }
     if (lane == 0) {
 #pragma unroll
         for (int j = 0; j < RPW; ++j) {
@@ -7269,12 +7285,12 @@ __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* we
 }
 template<int T, int NW, bool GLOBAL = false, bool LUT = true, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0>
-void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
+void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit, int up_type, const void* xq, void* hq,
                const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s) {
     const bool shared = sh_down && sh_out;
     const dim3 grid(n_ff / GU_ROWS, k + (shared && !SPLIT ? 1 : 0));
     moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES><<<grid, NW * 32, 0, s>>>(d, shared ? k : k + 1, n_embd, n_ff,
-        limit, (const block_q8_1*) xq, (block_q8_1*) hq, (const uint8_t*) sh_down, sh_type,
+        limit, up_type, (const block_q8_1*) xq, (block_q8_1*) hq, (const uint8_t*) sh_down, sh_type,
         (const block_q8_1*) sh_hq, n_ff_sh, sh_out);
     if constexpr (SPLIT) {
         if (shared) rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
@@ -7290,20 +7306,25 @@ void launch_expert_down(const MoeDev& d, int k, int n_embd, int n_ff, size_t off
 } // namespace
 #endif
 
-void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
+void moe_gate_up(int gu_type, int up_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s) {
     MoeDev d = d_in;
     d.skip = g_skip;
+    if (up_type != gu_type && !moe_supported(up_type)) {
+        std::fprintf(stderr, "glm_fast moe_gate_up: mixed up type %d unsupported\n", up_type);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 #if defined(MAYA_USE_HIP)
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = up_type == gu_type && (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);
     if (tuned) {
         // Packed sign expansion, original 16-wave/four-row geometry, grid in LDS.
         if (gu_type == 16)
-            launch_expert_gu<16, 16, false, true, false, true>(d, k, n_embd, n_ff, limit,
+            launch_expert_gu<16, 16, false, true, false, true>(d, k, n_embd, n_ff, limit, up_type,
                 xq, hq, sh_down, sh_type, sh_hq, n_ff_sh, sh_out, s);
         else
-            launch_expert_gu<22, 16, false, true, false, true>(d, k, n_embd, n_ff, limit,
+            launch_expert_gu<22, 16, false, true, false, true>(d, k, n_embd, n_ff, limit, up_type,
                 xq, hq, sh_down, sh_type, sh_hq, n_ff_sh, sh_out, s);
         launch_check("moe_gate_up RDNA3");
         return;
@@ -7321,7 +7342,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
     const size_t gx = sm60_gu_stage() && n_embd <= 4 * 4096 ? (size_t) (n_embd / 32) * sizeof(block_q8_1) : 0;
     switch (gu_type) {
 #define GLMF_GU(T) \
-        case T: moe_gate_up_kernel<T><<<grid, GU_WARPS * 32, gx, s>>>(d, kk, n_embd, n_ff, limit, X, H, SD, sh_type, SH, \
+        case T: moe_gate_up_kernel<T><<<grid, GU_WARPS * 32, gx, s>>>(d, kk, n_embd, n_ff, limit, up_type, X, H, SD, sh_type, SH, \
                                                                       n_ff_sh, sh_out); break;
         GLMF_GU(16) GLMF_GU(18) GLMF_GU(19) GLMF_GU(23) GLMF_GU(10) GLMF_GU(11) GLMF_GU(17) GLMF_GU(22) GLMF_GU(21) GLMF_GU(29)
         GLMF_GU(12) GLMF_GU(13) GLMF_GU(14) GLMF_GU(8)
@@ -7340,20 +7361,20 @@ namespace hip_expert_bench {
 void gate_up(Variant v, int type, const MoeDev& d, int k, int n_embd, int n_ff, float limit,
              const void* xq, void* hq, const void* sh_down, int sh_type, const void* sh_hq,
              int n_ff_sh, float* sh_out, cudaStream_t s) {
-    if (v == Variant::production) return moe_gate_up(type, d, k, n_embd, n_ff, limit, xq, hq,
+    if (v == Variant::production) return moe_gate_up(type, type, d, k, n_embd, n_ff, limit, xq, hq,
                                                    sh_down, sh_type, sh_hq, n_ff_sh, sh_out, s);
 #define BENCH_GU(T) case T: \
-    if (v == Variant::baseline) launch_expert_gu<T,16,false,false>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::direct_lds) launch_expert_gu<T,16,false,true,false,true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::direct_signs) launch_expert_gu<T,16,true,true,false,true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::vector_load) launch_expert_gu<T,16,true,true,false,false,true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::occupancy8) launch_expert_gu<T,16,true,true,true,false,false,8>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::split_shared) launch_expert_gu<T, 16, true, true, true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::global_plain) launch_expert_gu<T, 16, true, false>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::global_waves8) launch_expert_gu<T, 8, true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::waves8) launch_expert_gu<T, 8>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else if (v == Variant::global_grid) launch_expert_gu<T, 16, true>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
-    else launch_expert_gu<T, 16>(d,k,n_embd,n_ff,limit,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); break;
+    if (v == Variant::baseline) launch_expert_gu<T,16,false,false>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::direct_lds) launch_expert_gu<T,16,false,true,false,true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::direct_signs) launch_expert_gu<T,16,true,true,false,true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::vector_load) launch_expert_gu<T,16,true,true,false,false,true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::occupancy8) launch_expert_gu<T,16,true,true,true,false,false,8>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::split_shared) launch_expert_gu<T, 16, true, true, true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::global_plain) launch_expert_gu<T, 16, true, false>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::global_waves8) launch_expert_gu<T, 8, true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::waves8) launch_expert_gu<T, 8>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else if (v == Variant::global_grid) launch_expert_gu<T, 16, true>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); \
+    else launch_expert_gu<T, 16>(d,k,n_embd,n_ff,limit,type,xq,hq,sh_down,sh_type,sh_hq,n_ff_sh,sh_out,s); break;
     switch (type) { BENCH_GU(16) BENCH_GU(17) BENCH_GU(18) BENCH_GU(21) BENCH_GU(22)
         default: std::fprintf(stderr, "expert bench: unsupported type %d\n", type); std::abort(); }
 #undef BENCH_GU
@@ -7515,15 +7536,15 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
     if (tuned) {
         if (gu_type == 16)
             moe_gate_up_kernel<16, 16, true, false, false, true, false, 0, true><<<ggu, 16 * 32, 0, s>>>(
-                d, kk, n_embd, n_ff, limit, X, H, SD, sh_type, SH, n_ff_sh, sh_out);
+                d, kk, n_embd, n_ff, limit, gu_type, X, H, SD, sh_type, SH, n_ff_sh, sh_out);
         else
             moe_gate_up_kernel<22, 16, true, false, false, true, false, 0, true><<<ggu, 16 * 32, 0, s>>>(
-                d, kk, n_embd, n_ff, limit, X, H, SD, sh_type, SH, n_ff_sh, sh_out);
+                d, kk, n_embd, n_ff, limit, gu_type, X, H, SD, sh_type, SH, n_ff_sh, sh_out);
     } else {
         switch (gu_type) {
 #define GLMF_GUM(TT) \
             case TT: moe_gate_up_kernel<TT, GU_WARPS, false, false, false, false, false, 0, true><<<ggu, GU_WARPS * 32, 0, s>>>( \
-                d, kk, n_embd, n_ff, limit, X, H, SD, sh_type, SH, n_ff_sh, sh_out); break;
+                d, kk, n_embd, n_ff, limit, TT, X, H, SD, sh_type, SH, n_ff_sh, sh_out); break;
             GLMF_GUM(16) GLMF_GUM(18) GLMF_GUM(19) GLMF_GUM(23) GLMF_GUM(10) GLMF_GUM(11) GLMF_GUM(17) GLMF_GUM(22)
             GLMF_GUM(21) GLMF_GUM(29) GLMF_GUM(12) GLMF_GUM(13) GLMF_GUM(14)
 #undef GLMF_GUM
