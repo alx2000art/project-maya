@@ -1244,8 +1244,12 @@ bool Glm5Model::prefill_setup(std::string& err) {
             deq_ok(Ly.sh_up, "ffn_up_shexp", il);
             deq_ok(Ly.sh_down, "ffn_down_shexp", il);
             // glm-dsa B14.2 (EXL3: run_set_x3).  A matrix MMQ cannot multiply takes the FP16 products (expert_f16);
-            // only a type with neither keeps the whole prompt on the token path
-            if (!Ly.exl3 && !experts_fused(g, Ly.gu_type, Ly.d_type)) {
+            // only a type with neither keeps the whole prompt on the token path.  A layer whose gate and up are
+            // different types (a community quant) has no batched kernel yet: the prompt takes the token path, which
+            // reads them mixed
+            if (!Ly.exl3 && Ly.u_type != Ly.gu_type) {
+                why += "blk." + std::to_string(il) + " experts (mixed gate/up types) ";
+            } else if (!Ly.exl3 && !experts_fused(g, Ly.gu_type, Ly.d_type)) {
                 const bool gu_mmq = expert_mmq(g, Ly.gu_type), d_mmq = expert_mmq(g, Ly.d_type);
                 if ((!gu_mmq && !expert_f16(g, Ly.gu_type)) || (!d_mmq && !expert_f16(g, Ly.d_type))) {
                     why += "blk." + std::to_string(il) + " experts (types " + std::to_string(Ly.gu_type) + "/" +
@@ -1257,7 +1261,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
                                (d_mmq ? "" : std::string(" down ") + ggml_type_name((ggml_type) Ly.d_type)) + ", ";
                 }
             }
-            gstride = std::max(gstride, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type));
+            gstride = std::max(gstride, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type));
         } else {
             has_dense = true;
             deq_ok(Ly.ffn_gate, "ffn_gate", il);
@@ -1333,8 +1337,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
         const auto& Ly = F->L[(size_t) il];
         if (!Ly.moe) continue;
         blob_sum += Ly.blob;
-        stride_sum += glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type);
-        stride_max = std::max(stride_max, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type));
+        stride_sum += glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type);
+        stride_max = std::max(stride_max, glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type));
     }
     const int64_t keep = Glm5Model::pool_keep(g.n_exp_used);
     if (getenv("MAYA_GLM_PREFILL_KEEP") != nullptr)

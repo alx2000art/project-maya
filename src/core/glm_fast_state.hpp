@@ -448,6 +448,22 @@ inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
     return (blob + a - 1) / a * a;
 }
 
+// The same for a layer whose up matrix is another type (a community quant's mixed gate/up): every role's block size
+// divides the stride, so each expert's matrices keep whole blocks where the pool places them.
+inline size_t expert_stride(size_t blob, int gu_type, int up_type, int d_type) {
+    if (up_type == gu_type || gu_type == maya::kernels::exl3::kTypeEXL3 || up_type == maya::kernels::exl3::kTypeEXL3 ||
+        d_type == maya::kernels::exl3::kTypeEXL3)
+        return expert_stride(blob, gu_type, d_type);
+    size_t a = 16;
+    const size_t b1 = ggml_type_size((ggml_type) gu_type);
+    const size_t b2 = ggml_type_size((ggml_type) up_type);
+    const size_t b3 = ggml_type_size((ggml_type) d_type);
+    if (b1 > 0) a = std::lcm(a, b1);
+    if (b2 > 0) a = std::lcm(a, b2);
+    if (b3 > 0) a = std::lcm(a, b3);
+    return (blob + a - 1) / a * a;
+}
+
 // Linux with ZFS: what its ARC holds above its floor (c_min). The ARC gives that memory back under pressure, as the
 // page cache does, but MemAvailable leaves it out (#89: an ARC of 54 GB after a 95 GB download, MemAvailable 5 GB),
 // so the RAM-free measurements add it.  0 without ZFS and elsewhere.
@@ -613,8 +629,8 @@ struct Glm5Model::FastState {
         const float* router_bias = nullptr;
         WSlot sh_gate, sh_up, sh_down;
         WSlot ffn_gate, ffn_up, ffn_down;
-        int gu_type = 0, d_type = 0;
-        size_t blob = 0, down_off = 0, gu_bytes = 0, dn_bytes = 0;
+        int gu_type = 0, u_type = 0, d_type = 0;
+        size_t blob = 0, down_off = 0, gu_bytes = 0, up_bytes = 0, dn_bytes = 0;
         // the FFN width this instance computes (the routed experts', the shared expert's per expert, the dense FFN's):
         // the model's own, or a tensor-parallel member's slice [f0, f0 + ff) - then the blob above is the slice's and
         // src_gu / src_dn / src_d_row are the whole expert's in the shards (the reads take those, glm_tp.cu compacts)

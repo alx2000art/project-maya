@@ -290,6 +290,7 @@ void Glm5Model::fast_bind_dsa(int il, std::string& missing) {
             missing += P + "native experts ";
         } else {
             Ly.gu_type = nl.fmt.gu_type;
+            Ly.u_type = nl.fmt.u_type;
             Ly.d_type = nl.fmt.d_type;
             Ly.gu_bytes = (size_t) nl.fmt.gu_row * (size_t) g.n_ff_exp;
             Ly.dn_bytes = (size_t) nl.fmt.d_row * (size_t) g.n_embd;

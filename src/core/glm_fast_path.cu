@@ -1021,6 +1021,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 // EXL3: the blob is [gate | up | down], a part [trellis | suh | svh]
                 Ly.exl3 = true;
                 Ly.gu_type = Ly.d_type = maya::kernels::exl3::kTypeEXL3;
+                Ly.u_type = Ly.gu_type;
                 Ly.gu_bytes = nl.x_part(0);
                 Ly.dn_bytes = nl.x_part(2);
                 Ly.down_off = 2 * Ly.gu_bytes;
@@ -1035,17 +1036,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                 }
             } else {
                 Ly.gu_type = nl.fmt.gu_type;
+                Ly.u_type = nl.fmt.u_type;
                 Ly.d_type = nl.fmt.d_type;
                 Ly.gu_bytes = (size_t) nl.fmt.gu_row * (size_t) Ly.ff;
+                Ly.up_bytes = (size_t) nl.fmt.u_row * (size_t) Ly.ff;
                 Ly.d_row = Ly.ff == g.n_ff_exp ? nl.fmt.d_row : gf::row_bytes(Ly.d_type, Ly.ff);
                 Ly.dn_bytes = Ly.d_row * (size_t) g.n_embd;
-                Ly.down_off = 2 * Ly.gu_bytes;
-                Ly.blob = 2 * Ly.gu_bytes + Ly.dn_bytes;
+                Ly.down_off = Ly.gu_bytes + Ly.up_bytes;
+                Ly.blob = Ly.down_off + Ly.dn_bytes;
                 Ly.src_gu = (size_t) nl.fmt.gu_row * (size_t) g.n_ff_exp;
                 Ly.src_d_row = nl.fmt.d_row;
                 Ly.src_dn = (size_t) nl.fmt.d_row * (size_t) g.n_embd;
-                if (!gf::moe_supported(Ly.gu_type) || !gf::moe_supported(Ly.d_type) ||
+                if (!gf::moe_supported(Ly.gu_type) || !gf::moe_supported(Ly.u_type) || !gf::moe_supported(Ly.d_type) ||
                     gf::row_bytes(Ly.gu_type, g.n_embd) != nl.fmt.gu_row ||
+                    gf::row_bytes(Ly.u_type, g.n_embd) != nl.fmt.u_row ||
                     gf::row_bytes(Ly.d_type, g.n_ff_exp) != nl.fmt.d_row)
                     missing += P + "expert types " + std::to_string(Ly.gu_type) + "/" + std::to_string(Ly.d_type) + " ";
             }
@@ -1360,7 +1364,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         // partition in place
         const auto slot_stride = [&](int il) {
             const auto& Ly = F->L[(size_t) il];
-            return glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type);
+            return glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type);
         };
         // the pool's floor (a route's experts and the spares, every layer) and its largest slot: the budget's terms
         size_t stride_sum = 0, stride_max = 0;
@@ -1466,7 +1470,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             size_t expert_bytes = 0;
             for (int il = l0_; il < lt_; ++il) {
                 const auto& Ly = F->L[(size_t) il];
-                if (Ly.moe) expert_bytes += (size_t) g.n_expert * glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type);
+                if (Ly.moe) expert_bytes += (size_t) g.n_expert * glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.u_type, Ly.d_type);
             }
             if (avail_kb > 0 && expert_bytes > 0) {
                 room_u = glmfast::expert_pool_budget(true, free_b, (size_t) avail_kb * 1024, reserve,
