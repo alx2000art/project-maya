@@ -3294,6 +3294,17 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         err = "pack: an EXL3 model runs on the fast path only (unset MAYA_GLM_SLOW)";
         return false;
     }
+    // A community quant whose expert layers mix gate/up types: the fast path's expert kernels take one type for both
+    // (their routing then sees garbage), while the token path reads them with native_expert_grouped's two passes.
+    // Run the token path instead - the same fallback MAYA_GLM_SLOW=1 gives.  Checked before the uploads below,
+    // whose sizes fast_mode_ decides.
+    for (const auto& nl : pack_layers_)
+        if (nl.layer >= 0 && nl.fmt.mixed()) {
+            std::fprintf(stderr, "glm fast: off - layer %d's experts mix gate/up types; the token path reads them\n",
+                         nl.layer);
+            fast_mode_ = false;
+            break;
+        }
     const auto keep16 = [&](const Row& r, const maya::TensorInfo* t) {
         return (fast_mode_ || g_.arch == GlmArch::GlmDsa) && r.kind == "4" && t->elements() >= 65536;   // glm-dsa B3.5
     };
