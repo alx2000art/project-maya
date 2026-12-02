@@ -1158,9 +1158,6 @@ static int glm_pack_generate(const Options& o) {
                     (long long) st.pool_slots, st.pool_gb, (long long) st.ram_slots, st.ram_gb, model.has_mtp() ? 1 : 0,
                     model.dflash_ready() ? 1 : 0, model.vision_lend_bytes(), model.cpu_lane_threads(),
                     model.cpu_lane_threads_max(), model.pcie_share(), !model.tp_on() && model.prefill_chunk_for(256) > 1);
-        if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
-            std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
-        std::fflush(stdout);   // the server reads the INFO lines from the log as they are written
         // the Monitor's map of each GPU: what each part holds on its card, in bytes (Glm5Model::VramReport) - the
         // server finds the card NVML numbers by its PCI address and adds what NVML sees besides
         for (const auto& r : model.vram_report())
@@ -1182,6 +1179,9 @@ static int glm_pack_generate(const Options& o) {
                         cc.second);
         }
     }
+    if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
+        std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
+    std::fflush(stdout);   // the server reads the INFO lines as they are written (also on the token path)
 
     maya::kernels::SamplerParams sp;
     sp.greedy = o.greedy;
