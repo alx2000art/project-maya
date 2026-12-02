@@ -7485,6 +7485,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         F->kda_graphs.capture_failed = false;
         F->kda_graph_broken = true;
         graphs = false;
+        cudaGetLastError();   // (clear the capture error: direct launches on the stream must not inherit it)
         std::fprintf(stderr, "glm KDA graphs: capture failed (%s) - decoding with direct launches\n", e.c_str());
         e.clear();
         return true;
