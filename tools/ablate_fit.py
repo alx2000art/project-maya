@@ -228,8 +228,12 @@ def post(url: str, body: dict, key: str | None, timeout: float = 1800.0) -> dict
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": f"Bearer {key}"} if key else {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace").strip()
+        raise SystemExit(f"{e.code} {e.reason}: {detail}") from None
 
 
 def request(prompt: str, think: bool, ablate: bool, max_tokens: int, model: str | None) -> dict:
