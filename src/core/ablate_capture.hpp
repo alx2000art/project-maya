@@ -35,10 +35,17 @@ inline void put(const float* y, int T, int dim, cudaStream_t s) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
     std::vector<float> row((size_t) dim);
-    if (cudaStreamSynchronize(s) != cudaSuccess ||
-        cudaMemcpy(row.data(), y + (size_t) (T - 1) * (size_t) dim, (size_t) dim * sizeof(float),
-                   cudaMemcpyDefault) != cudaSuccess) {
-        std::fprintf(stderr, "MAYA_ABLATE_CAPTURE: a row could not be read back\n");
+    cudaError_t e = cudaStreamSynchronize(s);
+    if (e != cudaSuccess) e = cudaDeviceSynchronize();   // (a stale stream: the device is still current)
+    const float* src = y + (size_t) (T - 1) * (size_t) dim;
+    if (e == cudaSuccess)
+        e = cudaMemcpy(row.data(), src, (size_t) dim * sizeof(float), cudaMemcpyDefault);
+    if (e != cudaSuccess)   // (a host-mapped row: the default kind can refuse it)
+        e = cudaMemcpy(row.data(), src, (size_t) dim * sizeof(float), cudaMemcpyDeviceToHost);
+    if (e != cudaSuccess)
+        e = cudaMemcpy(row.data(), src, (size_t) dim * sizeof(float), cudaMemcpyHostToHost);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "MAYA_ABLATE_CAPTURE: a row could not be read back (%s)\n", cudaGetErrorString(e));
         return;
     }
     const int32_t h[2] = {(int32_t) T, (int32_t) dim};
