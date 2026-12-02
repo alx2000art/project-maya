@@ -2786,12 +2786,6 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
     const int cls = layer_class_[(size_t) layer];
     const size_t cls_stride = class_stride_[cls];
     uint8_t* cls_arena = pool_ + class_off_[cls];
-    struct StageDump {
-        uint8_t* dst;
-        int e;
-        uint64_t src_off;
-    };
-    std::vector<StageDump> dump_stage;
     for (int i = 0; i < k; ++i) {
         const int64_t key = (int64_t) layer * g_.n_expert + ids[i];
         int32_t slot = pool_slot_of_[(size_t) key];
@@ -2820,8 +2814,6 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                 }
                 staged_dst_[i] = dst;
                 staged_len_[i] = gu_bytes + up_bytes + dn_bytes;
-                if (nl.fmt.mixed() && dump_stage.size() < 4)
-                    dump_stage.push_back({dst, ids[i], nl.up_off + (uint64_t) ids[i] * up_bytes});
             } else if (bounce_) {
                 // pinned staging (MAYA_GLM_BOUNCE=1): CPU into the ring, then one stream-ordered
                 // device copy per miss.  Left of the default path after two driver wedges on this
@@ -2840,24 +2832,6 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                                 cudaMemcpyHostToDevice);
                 cudaMemcpyAsync(dst + gu_bytes + up_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes,
                                 cudaMemcpyHostToDevice);
-                static int dumps = 0;
-                if (dumps < 4 && nl.fmt.mixed()) {   // what the shard holds vs what the slot got
-                    ++dumps;
-                    uint8_t src[16] = {0}, slot[16] = {0};
-                    if (us.base)
-                        std::memcpy(src, us.base + nl.up_off + (uint64_t) ids[i] * up_bytes, sizeof src);
-                    cudaStreamSynchronize(0);
-                    cudaMemcpyAsync(slot, dst + gu_bytes, sizeof slot, cudaMemcpyDeviceToHost, 0);
-                    cudaStreamSynchronize(0);
-                    std::fprintf(stderr, "glm pool dump %d: layer %d expert %d up_off %llu up_bytes %zu\n",
-                                 dumps, layer, ids[i],
-                                 (unsigned long long) (nl.up_off + (uint64_t) ids[i] * up_bytes), up_bytes);
-                    std::fprintf(stderr, "  src:");
-                    for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
-                    std::fprintf(stderr, "\n  slot:");
-                    for (size_t k = 0; k < sizeof slot; ++k) std::fprintf(stderr, " %02x", slot[k]);
-                    std::fprintf(stderr, "\n");
-                }
             }
             ++pool_misses_;
         } else {
@@ -2882,22 +2856,6 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                                 cudaMemcpyHostToDevice);
                 staged_len_[(size_t) i] = 0;
             }
-        if (!dump_stage.empty()) {   // what the shard holds vs what the slot got (mixed layers)
-            cudaStreamSynchronize(0);
-            for (const StageDump& d : dump_stage) {
-                uint8_t src[16] = {0}, slot[16] = {0};
-                if (us.base) std::memcpy(src, us.base + d.src_off, sizeof src);
-                cudaMemcpyAsync(slot, d.dst + gu_bytes, sizeof slot, cudaMemcpyDeviceToHost, 0);
-                cudaStreamSynchronize(0);
-                std::fprintf(stderr, "glm pool stage dump: expert %d up_off %llu\n", d.e,
-                             (unsigned long long) d.src_off);
-                std::fprintf(stderr, "  src:");
-                for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
-                std::fprintf(stderr, "\n  slot:");
-                for (size_t k = 0; k < sizeof slot; ++k) std::fprintf(stderr, " %02x", slot[k]);
-                std::fprintf(stderr, "\n");
-            }
-        }
     }
     if (stats && (pool_hits_ + pool_misses_) % 420 == 0) {
         std::fprintf(stderr, "pool: hits %llu misses %llu (%.1f%%)\n", (unsigned long long) pool_hits_,

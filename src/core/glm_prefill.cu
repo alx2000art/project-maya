@@ -2665,26 +2665,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 cudaEventRecord(S->ev_pdone[(size_t) j / PrefillState::kPreEv], F->copy);
             S->pre_e.push_back(cand[(size_t) j].e);
         }
-        static int dumps = 0;
-        if (dumps < 4 && Ly.u_type != Ly.gu_type) {   // RAM-tier slot vs the prefill buffer (mixed layers)
-            cudaStreamSynchronize(F->copy);
-            for (int j = 0; j < n && dumps < 4; ++j) {
-                ++dumps;
-                uint8_t src[16] = {0}, dst[16] = {0};
-                cudaMemcpyAsync(src, RC.slot((size_t) cand[(size_t) j].rs) + Ly.gu_bytes, sizeof src,
-                                cudaMemcpyDeviceToHost, F->copy);
-                cudaMemcpyAsync(dst, S->pbuf + (size_t) j * P.stride + Ly.gu_bytes, sizeof dst,
-                                cudaMemcpyDeviceToHost, F->copy);
-                cudaStreamSynchronize(F->copy);
-                std::fprintf(stderr, "glm prefill prestage dump %d: expert %d up bytes (ram slot / pbuf)", dumps,
-                             cand[(size_t) j].e);
-                std::fprintf(stderr, "  ram:");
-                for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
-                std::fprintf(stderr, "\n  pbuf:");
-                for (size_t k = 0; k < sizeof dst; ++k) std::fprintf(stderr, " %02x", dst[k]);
-                std::fprintf(stderr, "\n");
-            }
-        }
         glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
         cudaEventRecord(S->ev_pready, F->copy);
         if (S->trace) {
@@ -3883,37 +3863,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int n_i = hb[i + 1] - hb[i];
                 if (n_i <= 0) continue;
                 if (mixed_gu) {   // gate and up, each converted by its own type; the F16 buffer keeps [gate | up]
-                    static bool said = false;
-                    if (!said) {
-                        said = true;
-                        std::fprintf(stderr, "glm prefill: mixed layer: gate %d, up %d, gu_bytes %zu, stride %zu\n",
-                                     Ly.gu_type, Ly.u_type, Ly.gu_bytes, stride);
-                    }
-                    static int dumps = 0;
-                    if (i == i0 && dumps < 8) {   // the first expert of each set: up slot bytes vs the shard's
-                        ++dumps;
-                        const int* ids_h = S->h_base + (hb - S->h_bounds);
-                        const int e0 = ids_h[i];
-                        uint8_t slot[16] = {0};
-                        cudaMemcpyAsync(slot, wbase + (size_t) i * stride + Ly.gu_bytes, sizeof slot,
-                                        cudaMemcpyDeviceToHost, s);
-                        cudaStreamSynchronize(s);
-                        std::fprintf(stderr, "glm prefill mixed dump %d: expert %d up slot bytes", dumps, e0);
-                        for (size_t k = 0; k < sizeof slot; ++k) std::fprintf(stderr, " %02x", slot[k]);
-                        std::fprintf(stderr, "\n");
-                    }
-                    const bool ok_g = mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, (int64_t) nff * E, s);
-                    const bool ok_u = mmq::to_f16(Ly.u_type, wbase + (size_t) i * stride + Ly.gu_bytes,
-                                                  S->w16 + (size_t) nff * E, (int64_t) nff * E, s);
-                    if (!ok_g || !ok_u) {
-                        static bool bad = false;
-                        if (!bad) {
-                            bad = true;
-                            std::fprintf(stderr,
-                                         "glm prefill: mixed layer FP16 conversion failed (gate %d ok=%d, up %d ok=%d)\n",
-                                         Ly.gu_type, (int) ok_g, Ly.u_type, (int) ok_u);
-                        }
-                    }
+                    mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, (int64_t) nff * E, s);
+                    mmq::to_f16(Ly.u_type, wbase + (size_t) i * stride + Ly.gu_bytes, S->w16 + (size_t) nff * E,
+                                (int64_t) nff * E, s);
                 } else {
                     mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, f16_wgu, s);
                 }
