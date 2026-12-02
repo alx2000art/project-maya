@@ -3863,9 +3863,24 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int n_i = hb[i + 1] - hb[i];
                 if (n_i <= 0) continue;
                 if (mixed_gu) {   // gate and up, each converted by its own type; the F16 buffer keeps [gate | up]
-                    mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, (int64_t) nff * E, s);
-                    mmq::to_f16(Ly.u_type, wbase + (size_t) i * stride + Ly.gu_bytes, S->w16 + (size_t) nff * E,
-                                (int64_t) nff * E, s);
+                    static bool said = false;
+                    if (!said) {
+                        said = true;
+                        std::fprintf(stderr, "glm prefill: mixed layer: gate %d, up %d, gu_bytes %zu, stride %zu\n",
+                                     Ly.gu_type, Ly.u_type, Ly.gu_bytes, stride);
+                    }
+                    const bool ok_g = mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, (int64_t) nff * E, s);
+                    const bool ok_u = mmq::to_f16(Ly.u_type, wbase + (size_t) i * stride + Ly.gu_bytes,
+                                                  S->w16 + (size_t) nff * E, (int64_t) nff * E, s);
+                    if (!ok_g || !ok_u) {
+                        static bool bad = false;
+                        if (!bad) {
+                            bad = true;
+                            std::fprintf(stderr,
+                                         "glm prefill: mixed layer FP16 conversion failed (gate %d ok=%d, up %d ok=%d)\n",
+                                         Ly.gu_type, (int) ok_g, Ly.u_type, (int) ok_u);
+                        }
+                    }
                 } else {
                     mmq::to_f16(Ly.gu_type, wbase + (size_t) i * stride, S->w16, f16_wgu, s);
                 }
