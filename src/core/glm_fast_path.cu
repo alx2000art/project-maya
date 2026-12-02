@@ -6308,6 +6308,21 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
     const size_t role_at = role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off;
     if (c1 > c0 && !glmtier::read_split(fast_->tier.get(), il, blob, role_at + c0, c1 - c0, [&](uint8_t* b) { read_slice(sh, off + c0, c1 - c0, b); }))   // glm-dsa B8.4
         read_slice(sh, off + c0, c1 - c0, blob + role_at + c0);
+    static int dumps = 0;
+    if (dumps < 6 && role == 1 && chunk == 0 && Ly.u_type != Ly.gu_type) {   // the up part: shard bytes vs the slot
+        ++dumps;
+        uint8_t src[16] = {0}, dst[16] = {0};
+        if (sh.base) std::memcpy(src, sh.base + off, sizeof src);
+        cudaMemcpyAsync(dst, blob + role_at, sizeof dst, cudaMemcpyDefault, 0);
+        cudaStreamSynchronize(0);
+        std::fprintf(stderr, "glm fast_read_part dump %d: layer %d expert %d off %llu len %zu\n",
+                     dumps, il, e, (unsigned long long) off, len);
+        std::fprintf(stderr, "  src:");
+        for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
+        std::fprintf(stderr, "\n  dst:");
+        for (size_t k = 0; k < sizeof dst; ++k) std::fprintf(stderr, " %02x", dst[k]);
+        std::fprintf(stderr, "\n");
+    }
 }
 
 // ---- LOOKAHEAD, for the route of layer il (service thread, F->mu held): score the predictions made for this layer
