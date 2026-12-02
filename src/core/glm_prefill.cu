@@ -3870,13 +3870,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                      Ly.gu_type, Ly.u_type, Ly.gu_bytes, stride);
                     }
                     static int dumps = 0;
-                    if (dumps < 8) {   // the first expert of each mixed layer: up slot bytes vs the shard's
+                    if (i == i0 && dumps < 8) {   // the first expert of each set: up slot bytes vs the shard's
                         ++dumps;
+                        const int* ids_h = S->h_base + (hb - S->h_bounds);
+                        const int e0 = ids_h[i];
                         uint8_t slot[16] = {0};
                         cudaMemcpyAsync(slot, wbase + (size_t) i * stride + Ly.gu_bytes, sizeof slot,
                                         cudaMemcpyDeviceToHost, s);
                         cudaStreamSynchronize(s);
-                        std::fprintf(stderr, "glm prefill mixed dump %d: up slot bytes", dumps);
+                        std::fprintf(stderr, "glm prefill mixed dump %d: expert %d up slot bytes", dumps, e0);
                         for (size_t k = 0; k < sizeof slot; ++k) std::fprintf(stderr, " %02x", slot[k]);
                         std::fprintf(stderr, "\n");
                     }
