@@ -2665,6 +2665,26 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 cudaEventRecord(S->ev_pdone[(size_t) j / PrefillState::kPreEv], F->copy);
             S->pre_e.push_back(cand[(size_t) j].e);
         }
+        static int dumps = 0;
+        if (dumps < 4 && Ly.u_type != Ly.gu_type) {   // RAM-tier slot vs the prefill buffer (mixed layers)
+            cudaStreamSynchronize(F->copy);
+            for (int j = 0; j < n && dumps < 4; ++j) {
+                ++dumps;
+                uint8_t src[16] = {0}, dst[16] = {0};
+                cudaMemcpyAsync(src, RC.slot((size_t) cand[(size_t) j].rs) + Ly.gu_bytes, sizeof src,
+                                cudaMemcpyDeviceToHost, F->copy);
+                cudaMemcpyAsync(dst, S->pbuf + (size_t) j * P.stride + Ly.gu_bytes, sizeof dst,
+                                cudaMemcpyDeviceToHost, F->copy);
+                cudaStreamSynchronize(F->copy);
+                std::fprintf(stderr, "glm prefill prestage dump %d: expert %d up bytes (ram slot / pbuf)", dumps,
+                             cand[(size_t) j].e);
+                std::fprintf(stderr, "  ram:");
+                for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
+                std::fprintf(stderr, "\n  pbuf:");
+                for (size_t k = 0; k < sizeof dst; ++k) std::fprintf(stderr, " %02x", dst[k]);
+                std::fprintf(stderr, "\n");
+            }
+        }
         glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
         cudaEventRecord(S->ev_pready, F->copy);
         if (S->trace) {
