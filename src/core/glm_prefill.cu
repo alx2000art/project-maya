@@ -3304,6 +3304,39 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         int counted = 0;
         for (int e = 0; e < NE; ++e) counted += S->h_counts[e];
         if (counted != T * K) {
+            // (debug, the error path only: which rows are bad, and are the logits/bias finite at all)
+            std::vector<int> dids((size_t) T * K);
+            std::vector<float> dlg((size_t) T * NE);
+            cudaMemcpy(dids.data(), M.ids, dids.size() * sizeof(int), cudaMemcpyDeviceToHost);
+            cudaMemcpy(dlg.data(), M.logits, dlg.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            int badrows = 0, first = -1, nf = 0, nb = 0;
+            for (int t = 0; t < T; ++t) {
+                bool b = false;
+                for (int j = 0; j < K; ++j)
+                    if (dids[(size_t) t * K + j] < 0) b = true;
+                if (b) {
+                    ++badrows;
+                    if (first < 0) first = t;
+                }
+            }
+            for (float v : dlg)
+                if (!std::isfinite(v)) ++nf;
+            std::vector<float> dbias;
+            if (Ly.router_bias != nullptr) {
+                dbias.resize(NE);
+                cudaMemcpy(dbias.data(), Ly.router_bias, NE * sizeof(float), cudaMemcpyDeviceToHost);
+                for (float v : dbias)
+                    if (!std::isfinite(v)) ++nb;
+            }
+            std::fprintf(stderr, "glm route dump: layer %d, %d of %d rows bad (first %d), %d non-finite logits of %zu, "
+                                 "%d non-finite bias of %zu\n", il, badrows, T, first, nf, dlg.size(), nb, dbias.size());
+            if (first >= 0) {
+                std::fprintf(stderr, "glm route dump row %d ids:", first);
+                for (int j = 0; j < K; ++j) std::fprintf(stderr, " %d", dids[(size_t) first * K + j]);
+                std::fprintf(stderr, " logits:");
+                for (int j = 0; j < 8; ++j) std::fprintf(stderr, " %.6g", dlg[(size_t) first * NE + j]);
+                std::fprintf(stderr, "\n");
+            }
             err = "glm router: prompt layer " + std::to_string(il) + " invalid expert ID or non-finite score (" +
                   std::to_string(counted) + " of " + std::to_string(T * K) + " routes)";
             return false;
