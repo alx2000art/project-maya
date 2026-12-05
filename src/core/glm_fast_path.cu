@@ -6309,7 +6309,7 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
     if (c1 > c0 && !glmtier::read_split(fast_->tier.get(), il, blob, role_at + c0, c1 - c0, [&](uint8_t* b) { read_slice(sh, off + c0, c1 - c0, b); }))   // glm-dsa B8.4
         read_slice(sh, off + c0, c1 - c0, blob + role_at + c0);
     static int dumps = 0;
-    if (dumps < 6 && role == 1 && chunk == 0 && Ly.u_type != Ly.gu_type) {   // the up part: shard bytes vs the slot
+    if (dumps < 12 && role == 1 && chunk == 0 && Ly.u_type != Ly.gu_type) {   // the up part: shard bytes vs the slot
         ++dumps;
         uint8_t src[16] = {0}, dst[16] = {0};
         if (sh.base) std::memcpy(src, sh.base + off, sizeof src);
