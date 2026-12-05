@@ -241,6 +241,36 @@ MlaAttnPath mla_attn_path() {
     return gb::mla_wmma2_default() ? MlaAttnPath::WMMA2 : MlaAttnPath::F16Q;
 }
 #endif
+// MAYA_GLM_FINITE_CHECK=1 (debug): a stage's rows counted for non-finite values, the first bad row printed.  The
+// prompt's stages run in order, so the first line names the stage that produced the garbage (a router fed it).
+__global__ void finite_rows_kernel(const float* __restrict__ x, int T, int W, int* __restrict__ db) {
+    const int r = blockIdx.x;
+    if (r >= T) return;
+    int bad = 0;
+    for (int i = threadIdx.x; i < W; i += blockDim.x)
+        if (!isfinite(x[(size_t) r * (size_t) W + (size_t) i])) bad = 1;
+    if (bad && threadIdx.x == 0) {
+        atomicMin(&db[0], r + 1);   // (0: none)
+        atomicAdd(&db[1], 1);
+    }
+}
+void finite_check(const char* name, const float* rows, int T, int W, cudaStream_t s) {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_FINITE_CHECK");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (!on || rows == nullptr || T <= 0 || W <= 0) return;
+    int* db = nullptr;
+    if (cudaMalloc(&db, 2 * sizeof(int)) != cudaSuccess) return;
+    cudaMemset(db, 0, 2 * sizeof(int));
+    finite_rows_kernel<<<(unsigned) (T + 255) / 256, 256, 0, s>>>(rows, T, W, db);
+    int h[2] = {0, 0};
+    cudaMemcpyAsync(h, db, sizeof(h), cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+    cudaFree(db);
+    if (h[0] != 0)
+        std::fprintf(stderr, "glm finite %s: %d of %d rows non-finite, first %d\n", name, h[1], T, h[0] - 1);
+}
 // The Volta grouped-WMMA MoE products (MAYA_PF_WMMA, the same switch as the Qwen prompt path): the FP16
 // tensor-core grouped GEMM replaces MMQ's dp4a products for a layer whose gate/up and down are IQ formats the
 // kernel decodes (its gate/up tile is 256 values wide, so E must split into whole 256-value chunks; its down
@@ -2379,7 +2409,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     static const long long cb_pos = getenv("GLM_CB_PF_POS") ? std::atoll(getenv("GLM_CB_PF_POS")) : -1;
     static const char* cb_all = getenv("GLM_CB_PF_ALL");   // (debug: "<seam-layer>,..." - every row, appended)
     const auto dump_row = [&](const std::string& name, const float* rows, int width, int row = -1) {
-        if (cb_dir == nullptr || !cb_dir[0]) return;
+        if (cb_dir == nullptr || !cb_dir[0]) {
+            finite_check(name.c_str(), rows, T, width, s);   // (MAYA_GLM_FINITE_CHECK: the stage's bad rows)
+            return;
+        }
+        finite_check(name.c_str(), rows, T, width, s);
         if (cb_all != nullptr) {
             if (("," + std::string(cb_all) + ",").find("," + name + ",") == std::string::npos) return;
             cudaStreamSynchronize(s);
@@ -3253,6 +3287,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         sgemm_bf16(Ly.router, NE, E, S->x, E, M.logits, NE, T, 1.0f);
         gb::route(M.logits, Ly.router_bias, NE, K, g.w_scale, g.norm_w != 0, T, M.ids, M.rw, s); }
         gb::expert_count(M.ids, T * K, NE, M.counts, M.rank, s);
+        finite_check(("router-" + std::to_string(il)).c_str(), M.logits, T, NE, s);   // (MAYA_GLM_FINITE_CHECK)
         gb::copy_i32(M.counts, S->h_counts, NE, s);   // (not a copy: the engine may be busy with x, x_down)
         if (calc_on) {   // the routes for the other part, the same way (landed by the sync below)
             gb::copy_i32(M.ids, S->cid_h, T * K, s);
