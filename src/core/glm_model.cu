@@ -2832,6 +2832,24 @@ void maya::core::Glm5Model::pool_ensure(int layer, const int* ids, int k) {
                                 cudaMemcpyHostToDevice);
                 cudaMemcpyAsync(dst + gu_bytes + up_bytes, ds.base + nl.down_off + (uint64_t) ids[i] * dn_bytes, dn_bytes,
                                 cudaMemcpyHostToDevice);
+                static int dumps = 0;
+                if (dumps < 12 && nl.fmt.mixed()) {   // the up role: shard bytes vs the slot
+                    ++dumps;
+                    uint8_t src[16] = {0}, slot[16] = {0};
+                    if (us.base)
+                        std::memcpy(src, us.base + nl.up_off + (uint64_t) ids[i] * up_bytes, sizeof src);
+                    cudaStreamSynchronize(0);
+                    cudaMemcpyAsync(slot, dst + gu_bytes, sizeof slot, cudaMemcpyDeviceToHost, 0);
+                    cudaStreamSynchronize(0);
+                    std::fprintf(stderr, "glm pool up dump %d: layer %d expert %d off %llu len %zu\n",
+                                 dumps, layer, ids[i],
+                                 (unsigned long long) (nl.up_off + (uint64_t) ids[i] * up_bytes), up_bytes);
+                    std::fprintf(stderr, "  src:");
+                    for (size_t k = 0; k < sizeof src; ++k) std::fprintf(stderr, " %02x", src[k]);
+                    std::fprintf(stderr, "\n  slot:");
+                    for (size_t k = 0; k < sizeof slot; ++k) std::fprintf(stderr, " %02x", slot[k]);
+                    std::fprintf(stderr, "\n");
+                }
             }
             ++pool_misses_;
         } else {
