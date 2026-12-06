@@ -3343,6 +3343,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
             std::fprintf(stderr, "glm route dump: layer %d, %d of %d rows bad (first %d), %d non-finite logits of %zu, "
                                  "%d non-finite bias of %zu\n", il, badrows, T, first, nf, dlg.size(), nb, dbias.size());
+            std::fprintf(stderr, "glm route dump ptrs: x=%p logits=%p ids=%p rw=%p counts=%p h_counts=%p w32=%p w16=%p "
+                                 "ffn=%p\n", (const void*) S->x, (const void*) M.logits, (const void*) M.ids,
+                         (const void*) M.rw, (const void*) M.counts, (const void*) S->h_counts, (const void*) S->w32,
+                         (const void*) S->w16, (const void*) S->ffn);
+            if (!dlg.empty()) {
+                std::fprintf(stderr, "glm route dump row 0 logits:");
+                for (int j = 0; j < 8; ++j) std::fprintf(stderr, " %.6g", dlg[j]);
+                std::fprintf(stderr, "\n");
+            }
             if (first >= 0) {
                 std::fprintf(stderr, "glm route dump row %d ids:", first);
                 for (int j = 0; j < K; ++j) std::fprintf(stderr, " %d", dids[(size_t) first * K + j]);
