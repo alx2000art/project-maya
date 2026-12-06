@@ -260,8 +260,20 @@ void finite_check(const char* name, const float* rows, int T, int W, cudaStream_
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (!on || rows == nullptr || T <= 0 || W <= 0) return;
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        std::fprintf(stderr, "glm finite: check on (%s, T=%d W=%d)\n", name, T, W);
+    }
     int* db = nullptr;
-    if (cudaMalloc(&db, 2 * sizeof(int)) != cudaSuccess) return;
+    if (cudaMalloc(&db, 2 * sizeof(int)) != cudaSuccess) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            std::fprintf(stderr, "glm finite: cudaMalloc failed (%s)\n", cudaGetErrorString(cudaGetLastError()));
+        }
+        return;
+    }
     cudaMemset(db, 0, 2 * sizeof(int));
     finite_rows_kernel<<<(unsigned) (T + 255) / 256, 256, 0, s>>>(rows, T, W, db);
     int h[2] = {0, 0};
