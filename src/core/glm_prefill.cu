@@ -275,13 +275,13 @@ void finite_check(const char* name, const float* rows, int T, int W, cudaStream_
         return;
     }
     cudaMemset(db, 0, 2 * sizeof(int));
+    cudaDeviceSynchronize();   // (the stage may be produced on another stream than s: wait for the device)
     finite_rows_kernel<<<(unsigned) (T + 255) / 256, 256, 0, s>>>(rows, T, W, db);
     int h[2] = {0, 0};
-    cudaStreamSynchronize(s);
+    cudaDeviceSynchronize();
     cudaMemcpy(h, db, sizeof(h), cudaMemcpyDeviceToHost);   // (sync: the destination is not pinned)
     cudaFree(db);
-    if (h[0] != 0)
-        std::fprintf(stderr, "glm finite %s: %d of %d rows non-finite, first %d\n", name, h[1], T, h[0] - 1);
+    std::fprintf(stderr, "glm finite %s: %d of %d rows non-finite, first %d\n", name, h[1], T, h[0] - 1);
 }
 // The Volta grouped-WMMA MoE products (MAYA_PF_WMMA, the same switch as the Qwen prompt path): the FP16
 // tensor-core grouped GEMM replaces MMQ's dp4a products for a layer whose gate/up and down are IQ formats the
