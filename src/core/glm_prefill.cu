@@ -265,8 +265,8 @@ void finite_check(const char* name, const float* rows, int T, int W, cudaStream_
     cudaMemset(db, 0, 2 * sizeof(int));
     finite_rows_kernel<<<(unsigned) (T + 255) / 256, 256, 0, s>>>(rows, T, W, db);
     int h[2] = {0, 0};
-    cudaMemcpyAsync(h, db, sizeof(h), cudaMemcpyDeviceToHost, s);
     cudaStreamSynchronize(s);
+    cudaMemcpy(h, db, sizeof(h), cudaMemcpyDeviceToHost);   // (sync: the destination is not pinned)
     cudaFree(db);
     if (h[0] != 0)
         std::fprintf(stderr, "glm finite %s: %d of %d rows non-finite, first %d\n", name, h[1], T, h[0] - 1);
@@ -3283,6 +3283,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             hgemm_q(Ly.sh_down, E, FF, M.sh16, FF, S->ffn + (size_t) t0 * E, E, tn, 0.0f);
         }
         S->mark("shexp", s);
+        finite_check(("router_in-" + std::to_string(il)).c_str(), S->x, T, E, s);   // (MAYA_GLM_FINITE_CHECK)
         if (g.arch == GlmArch::GlmDsa) { if (!glmpf::route(pio, Ly.router_w, Ly.router_type, Ly.router_bias, M.logits, M.ids, M.rw, err)) return false; } else {   // glm-dsa B9.1: F32 router, HF norm
         sgemm_bf16(Ly.router, NE, E, S->x, E, M.logits, NE, T, 1.0f);
         gb::route(M.logits, Ly.router_bias, NE, K, g.w_scale, g.norm_w != 0, T, M.ids, M.rw, s); }
