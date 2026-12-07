@@ -247,8 +247,10 @@ __global__ void finite_rows_kernel(const float* __restrict__ x, int T, int W, in
     const int r = blockIdx.x;
     if (r >= T) return;
     int bad = 0;
-    for (int i = threadIdx.x; i < W; i += blockDim.x)
-        if (!isfinite(x[(size_t) r * (size_t) W + (size_t) i])) bad = 1;
+    for (int i = threadIdx.x; i < W; i += blockDim.x) {
+        const float v = x[(size_t) r * (size_t) W + (size_t) i];
+        if (!isfinite(v) || fabsf(v) > 1e30f) bad = 1;   // (a huge finite value overflows the GEMMs)
+    }
     if (bad && threadIdx.x == 0) {
         atomicMin(&db[0], r + 1);   // (0: none)
         atomicAdd(&db[1], 1);
